@@ -1,0 +1,16 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { loadEpoch, saveEpoch, epochWritable } from "../dist/epoch.js";
+let fails = 0; const check = (n, ok, x = "") => { console.log(`${ok ? "PASS" : "FAIL"}  ${n} ${x}`); if (!ok) fails++; };
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "epoch-"));
+const f = path.join(dir, "epoch");
+check("no file -> base epoch", loadEpoch(f, "1") === "1");
+check("save works", saveEpoch(f, "1.123") && fs.readFileSync(f, "utf8") === "1.123");
+check("load returns saved post-trip epoch", loadEpoch(f, "1") === "1.123");
+check("TOKEN_EPOCH bump ignores stale file", loadEpoch(f, "2") === "2");
+check("no temp files left behind", fs.readdirSync(dir).length === 1);
+check("writable dir detected", epochWritable(f));
+check("missing dir: save fails, not writable", !saveEpoch(path.join(dir, "nope", "epoch"), "1.9") && !epochWritable(path.join(dir, "nope", "epoch")));
+fs.rmSync(dir, { recursive: true, force: true });
+process.exit(fails ? 1 : 0);

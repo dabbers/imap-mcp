@@ -6,6 +6,8 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     tmpfs: [/tmp]
+    # Writable state that must survive restarts and redeploys (token revocation epoch).
+    volumes: [imap-mcp-state:/data]
     mem_limit: 256m
     pids_limit: 64
     logging:
@@ -23,14 +25,15 @@ services:
       TOKEN_SIGNING_KEY: ${TOKEN_SIGNING_KEY}
       ACCESS_TOKEN_DAYS: ${ACCESS_TOKEN_DAYS:-14}
       TOKEN_EPOCH: ${TOKEN_EPOCH:-1}
+      EPOCH_FILE: /data/epoch
       ALLOWED_FOLDERS: "${ALLOWED_FOLDERS:-*}"
       MAX_DAYS_BACK: ${MAX_DAYS_BACK:-90}
       MAX_BODY_CHARS: ${MAX_BODY_CHARS:-20000}
       MAX_MESSAGE_BYTES: ${MAX_MESSAGE_BYTES:-3145728}
       STRIP_URLS: ${STRIP_URLS:-true}
-      RATE_LIMIT_PER_MIN: ${RATE_LIMIT_PER_MIN:-30}
+      RATE_LIMIT_PER_MIN: ${RATE_LIMIT_PER_MIN:-120}
       MAX_CONCURRENT: ${MAX_CONCURRENT:-1}
-      CALLS_PER_MIN: ${CALLS_PER_MIN:-10}
+      CALLS_PER_MIN: ${CALLS_PER_MIN:-30}
       SEARCHES_PER_HOUR: ${SEARCHES_PER_HOUR:-40}
       BODIES_PER_HOUR: ${BODIES_PER_HOUR:-20}
       BODIES_PER_DAY: ${BODIES_PER_DAY:-80}
@@ -53,6 +56,9 @@ services:
       - traefik.http.routers.imap-mcp-api.service=imap-mcp-svc
       - traefik.http.services.imap-mcp-svc.loadbalancer.server.port=3000
     networks: [dokploy-network]
+
+volumes:
+  imap-mcp-state:
 
 networks:
   dokploy-network:

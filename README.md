@@ -29,14 +29,16 @@ Run `npm run build && node test/sens.mjs` to check the rules.
 
 Set up: `node dist/gen-totp.js` prints `TOTP_SECRET`, `TOKEN_SIGNING_KEY` and an `otpauth://` URI to add to 1Password/Authy/Google Authenticator. Connecting in claude.ai: add the connector URL with no client ID/secret (Claude self-registers), approve, enter the code.
 
-`node test/oauth-flow.mjs` exercises the whole flow (401 → discovery → DCR → TOTP → PKCE → token → expiry).
+`node test/oauth-flow.mjs` exercises the whole flow (401 → discovery → DCR → TOTP → PKCE → token → restart → expiry). `node test/budget.mjs` and `node test/epoch.mjs` cover the tripwire and epoch persistence.
+
+After a correct code the page returns 200 and navigates itself back to Claude (meta refresh, plus a **Continue to Claude** button) instead of answering the form POST with a 302. The page's CSP has `form-action 'self'`, and some browsers apply that to a redirect that answers a form POST, which silently dropped the hop to claude.ai on iOS: the code was spent but the page never moved. A wrong or already-used code re-renders the form with a message, since the iOS sign-in sheet has no Back button.
 
 ## Exfiltration budgets
 Sized for how an assistant uses mail, so a stolen token can't bulk-export. All sliding windows, global:
 
 | Budget | Default |
 |---|---|
-| tool calls / minute | 10 |
+| tool calls / minute | 30 |
 | searches / hour | 40 |
 | rows per search | ≤ 20 |
 | message bodies / hour | 20 |
@@ -45,16 +47,23 @@ Sized for how an assistant uses mail, so a stolen token can't bulk-export. All s
 
 Worst case with a valid token: **60 unique bodies in 24 h, then nothing until the window slides.** Withheld (sensitive) messages are never downloaded, so they cost nothing.
 
-Over-budget calls return a tool error that tells the model not to retry. **Tripwire:** `TRIPWIRE_REJECTS` (5) rejected calls within an hour revokes the current token on the spot (logged as `TRIPWIRE`); the connector shows as disconnected and you must enter a fresh TOTP. A fresh TOTP clears the trip and the *hourly* windows so your new session isn't punished for the abuser's usage; the daily and distinct-uid caps are not reset, so re-authorizing never raises the exfiltration ceiling. The revocation epoch is persisted to `/tmp` (tmpfs), so a crash-restart does not un-revoke a token; a redeploy does.
+Over-budget calls return a tool error that tells the model not to retry. Rejections come in two kinds:
+
+- **Pacing** (calls/minute, searches/hour, bodies/hour): the caller is going fast. The call is refused, nothing else happens. Claude fans out parallel calls (a morning brief can fire a dozen searches at once), so these happen in ordinary use and must not cost you a sign-in.
+- **Ceiling** (bodies/day, distinct messages/day): the caller is pushing against the most mail a token can ever read. These count toward the tripwire.
+
+**Tripwire:** `TRIPWIRE_REJECTS` (5) *ceiling* rejects within an hour revokes the current token on the spot (logged as `TRIPWIRE`); the connector shows as disconnected and you must enter a fresh TOTP. A fresh TOTP clears the trip and the *hourly* windows so your new session isn't punished for the abuser's usage; the daily and distinct-uid caps are not reset, so re-authorizing never raises the exfiltration ceiling. Pacing rejects never trip it, so a stolen token is still held to the same 60-unique-bodies-a-day ceiling; it just isn't revoked for being fast.
+
+The revocation epoch is persisted to the `imap-mcp-state` volume (`EPOCH_FILE`, default `/data/epoch`), so a restart or redeploy neither un-revokes a tripped token nor kills the token you made with a fresh TOTP after the trip. (It used to live on tmpfs, which did both.) To check whether the tripwire is why you had to reconnect: `docker logs <container> 2>&1 | grep TRIPWIRE`.
 
 A body-withheld read (sensitive verdict only after download) still counts against the body budgets — conservative on purpose.
 
 Counters live in process memory and reset on container restart, which a token holder cannot trigger.
 
 ## Abuse limits
-- `RATE_LIMIT_PER_MIN` (default 30) raw requests on the MCP endpoint; `MAX_CONCURRENT` (1) IMAP session, 8 queued.
+- `RATE_LIMIT_PER_MIN` (default 120) raw requests on the MCP endpoint; `MAX_CONCURRENT` (1) IMAP session, 8 queued.
 - `MAX_MESSAGE_BYTES` (3 MB): larger mail is refused, not downloaded. IMAP connect/greeting timeouts 10 s.
-- `mem_limit` 256 MB, `pids_limit` 64, log rotation, read-only root FS, no capabilities, non-root.
+- `mem_limit` 256 MB, `pids_limit` 64, log rotation, read-only root FS (only `/tmp` tmpfs and the `/data` state volume are writable), no capabilities, non-root.
 - With `PUBLIC_HOST` set, requests with any other `Host` header are rejected (403).
 
 ## Logging

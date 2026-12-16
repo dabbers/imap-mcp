@@ -1,6 +1,5 @@
 import express, { type Request, type Response, type NextFunction } from "express";
 import crypto from "node:crypto";
-import fs from "node:fs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
@@ -10,6 +9,7 @@ import { convert } from "html-to-text";
 import { scoreMessage, redactInline } from "./sensitivity.js";
 import { oauthRouter, verifyAccessToken, challenge, type OAuthConfig } from "./oauth.js";
 import { Budget, BudgetExceeded } from "./budget.js";
+import { loadEpoch, saveEpoch, epochWritable } from "./epoch.js";
 
 // ---------- config ----------
 function req(name: string): string {
@@ -43,10 +43,10 @@ const cfg = {
   maxMessageBytes: num("MAX_MESSAGE_BYTES", 3 * 1024 * 1024),
   stripUrls: (process.env.STRIP_URLS ?? "true") === "true",
   port: num("PORT", 3000),
-  rateLimitPerMin: num("RATE_LIMIT_PER_MIN", 30),
+  rateLimitPerMin: num("RATE_LIMIT_PER_MIN", 120),
   maxConcurrent: num("MAX_CONCURRENT", 1),
   budget: {
-    callsPerMin: num("CALLS_PER_MIN", 10),
+    callsPerMin: num("CALLS_PER_MIN", 30),
     searchesPerHour: num("SEARCHES_PER_HOUR", 40),
     bodiesPerHour: num("BODIES_PER_HOUR", 20),
     bodiesPerDay: num("BODIES_PER_DAY", 80),
@@ -74,14 +74,18 @@ if (cfg.totpSecret && !/^[A-Z2-7]{26,}$/.test(cfg.totpSecret)) {
 }
 if (!cfg.totpSecret) console.warn("WARNING: TOTP_SECRET not set; the URL path secret is the only client auth.");
 
-// Runtime epoch: tokens embed it; bumping it revokes every token issued so far (until a fresh TOTP).
-const EPOCH_FILE = process.env.EPOCH_FILE ?? "/tmp/imap-mcp-epoch";
-let runtimeEpoch = cfg.tokenEpoch;
-try { const e = fs.readFileSync(EPOCH_FILE, "utf8").trim(); if (e.startsWith(cfg.tokenEpoch + ".")) runtimeEpoch = e; } catch {}
+// Runtime epoch: tokens embed it; a tripwire trip moves it, revoking every token issued so far
+// (until a fresh TOTP). Persisted on a volume so restarts neither un-revoke old tokens nor
+// invalidate the token issued after the trip (see src/epoch.ts).
+const EPOCH_FILE = process.env.EPOCH_FILE ?? "/data/epoch";
+let runtimeEpoch = loadEpoch(EPOCH_FILE, cfg.tokenEpoch);
+if (cfg.totpSecret && !epochWritable(EPOCH_FILE)) {
+  console.warn(`WARNING: EPOCH_FILE directory not writable (${EPOCH_FILE}). A tripwire revocation will not survive a restart. Mount a volume there.`);
+}
 const budget = new Budget(cfg.budget, () => {
   runtimeEpoch = `${cfg.tokenEpoch}.${Date.now()}`;
-  try { fs.writeFileSync(EPOCH_FILE, runtimeEpoch); } catch {}
-  console.log(JSON.stringify({ ts: new Date().toISOString(), TRIPWIRE: "token revoked; fresh TOTP required", budget: budget.snapshot() }));
+  const saved = saveEpoch(EPOCH_FILE, runtimeEpoch);
+  console.log(JSON.stringify({ ts: new Date().toISOString(), TRIPWIRE: "token revoked; fresh TOTP required", epochSaved: saved, budget: budget.snapshot() }));
 });
 
 // ---------- IPv4 allowlist ----------
