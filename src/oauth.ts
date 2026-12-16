@@ -89,13 +89,13 @@ function totpFailed(ip: string) {
 const usedTotp = new Map<string, number>();
 const usedCodes = new Set<string>(); // single-use enforcement for auth codes (5-min lifetime)
 
-const page = (title: string, body: string) => `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-<title>${title}</title><style>body{font:16px system-ui;max-width:28rem;margin:4rem auto;padding:0 1rem;color:#222}input{font:inherit;font-size:1.5rem;letter-spacing:.3em;width:100%;padding:.5rem;box-sizing:border-box}button{font:inherit;padding:.6rem 1.2rem;margin-top:1rem}code{background:#eee;padding:.1em .3em}.err{color:#b00}</style>
+const page = (title: string, body: string, head = "") => `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>${title}</title>${head}<style>body{font:16px system-ui;max-width:28rem;margin:4rem auto;padding:0 1rem;color:#222}input{font:inherit;font-size:1.5rem;letter-spacing:.3em;width:100%;padding:.5rem;box-sizing:border-box}button,.btn{font:inherit;padding:.6rem 1.2rem;margin-top:1rem}.btn{display:inline-block;border:1px solid #888;border-radius:4px;color:inherit;text-decoration:none;background:#f3f3f3}code{background:#eee;padding:.1em .3em}.err{color:#b00}</style>
 <body>${body}</body>`;
 
 export function oauthRouter(cfg: OAuthConfig): Router {
   const r = express.Router();
-  const form = express.urlencoded({ extended: false, limit: "8kb" });
+  const form_ = express.urlencoded({ extended: false, limit: "8kb" });
   const json = express.json({ limit: "8kb" });
 
   // --- discovery ---
@@ -153,31 +153,40 @@ export function oauthRouter(cfg: OAuthConfig): Router {
       "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" });
     next();
   });
+  const esc = (v: string) => v.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  function form(a: { client_id: string; redirect_uri: string; code_challenge: string; state: string }, err?: string) {
+    const host = new URL(a.redirect_uri).host;
+    const hidden = (["client_id", "redirect_uri", "code_challenge", "state"] as const)
+      .map((k) => `<input type=hidden name=${k} value="${esc(a[k])}">`).join("");
+    return page("Connect mail", `<h1>Connect read-only mail</h1>
+<p>Granting <code>${esc(host)}</code> read access for <b>${cfg.accessTokenDays} days</b>. Enter the current code from your authenticator.</p>
+${err ? `<p class=err>${err}</p>` : ""}<form method=post action="/oauth/authorize">${hidden}<input type=hidden name=code_challenge_method value=S256>
+<input name=totp inputmode=numeric autocomplete=one-time-code pattern="[0-9]{6}" placeholder="000000" autofocus required>
+<button>Approve</button></form>`);
+  }
+
   r.get("/oauth/authorize", (q, res) => {
     const a = parseAuthz(q.query as Record<string, unknown>);
     if ("err" in a) return res.status(400).send(page("Error", `<h1>Invalid request</h1><p class=err>${a.err}</p>`));
-    const host = new URL(a.redirect_uri).host;
-    const hidden = ["client_id", "redirect_uri", "code_challenge", "state"]
-      .map((k) => `<input type=hidden name=${k} value="${(a as any)[k].replace(/"/g, "&quot;")}">`).join("");
-    res.send(page("Connect mail", `<h1>Connect read-only mail</h1>
-<p>Granting <code>${host}</code> read access for <b>${cfg.accessTokenDays} days</b>. Enter the current code from your authenticator.</p>
-<form method=post action="/oauth/authorize">${hidden}<input type=hidden name=code_challenge_method value=S256>
-<input name=totp inputmode=numeric autocomplete=one-time-code pattern="[0-9]{6}" placeholder="000000" autofocus required>
-<button>Approve</button></form>`));
+    res.send(form(a));
   });
 
-  r.post("/oauth/authorize", form, (q, res) => {
+  r.post("/oauth/authorize", form_, (q, res) => {
     const a = parseAuthz(q.body ?? {});
     if ("err" in a) return res.status(400).send(page("Error", `<h1>Invalid request</h1><p class=err>${a.err}</p>`));
     const ip = q.ip ?? "";
     if (!totpAttemptAllowed(ip)) return res.status(429).send(page("Slow down", "<h1>Too many attempts</h1><p>Try again later.</p>"));
-    const totp = String(q.body?.totp ?? "");
+    const totp = String(q.body?.totp ?? "").replace(/\s/g, "");
     const now = Date.now();
     for (const [k, t] of usedTotp) if (t <= now - 120_000) usedTotp.delete(k);
-    if (!/^\d{6}$/.test(totp) || usedTotp.has(totp) || !verifyTotp(cfg.totpSecret, totp)) {
+    const reused = usedTotp.has(totp);
+    if (!/^\d{6}$/.test(totp) || reused || !verifyTotp(cfg.totpSecret, totp)) {
       totpFailed(ip);
-      console.log(JSON.stringify({ ts: new Date().toISOString(), oauth: "totp_fail", ip }));
-      return res.status(401).send(page("Wrong code", `<h1>Wrong code</h1><p class=err>Go back and try again.</p>`));
+      console.log(JSON.stringify({ ts: new Date().toISOString(), oauth: "totp_fail", reused, ip }));
+      // Re-render the form in place: the iOS sign-in sheet has no Back button.
+      return res.status(401).send(form(a, reused
+        ? "That code was already used. Wait for the next code from your authenticator."
+        : "Wrong code. Try again."));
     }
     usedTotp.set(totp, now);
     const nonce = crypto.randomBytes(12).toString("base64url");
@@ -186,11 +195,19 @@ export function oauthRouter(cfg: OAuthConfig): Router {
     const u = new URL(a.redirect_uri);
     u.searchParams.set("code", code);
     if (a.state) u.searchParams.set("state", a.state);
-    res.redirect(302, u.toString());
+    // No 302 here. This page's CSP has form-action 'self', and browsers disagree on whether
+    // form-action also covers a redirect that answers the form POST. Where it does, the hop to
+    // claude.ai is dropped silently: the TOTP is already consumed, but the page never moves (the
+    // iOS symptom). A 200 page that navigates itself is an ordinary top-level navigation, which
+    // form-action doesn't govern, and the button is a manual fallback.
+    const href = esc(u.toString());
+    res.send(page("Approved", `<h1>Approved</h1><p>Returning you to Claude…</p>
+<p><a class=btn href="${href}">Continue to Claude</a></p>
+<p>If nothing happens, tap the button. It works for 5 minutes.</p>`, `<meta http-equiv=refresh content="0;url=${href}">`));
   });
 
   // --- token ---
-  r.post("/oauth/token", form, (q, res) => {
+  r.post("/oauth/token", form_, (q, res) => {
     const b = q.body ?? {};
     if (b.grant_type === "refresh_token") return res.status(400).json({ error: "invalid_grant", error_description: "refresh not supported; re-authorize" });
     if (b.grant_type !== "authorization_code") return res.status(400).json({ error: "unsupported_grant_type" });

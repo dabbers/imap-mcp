@@ -2,6 +2,14 @@
 // a few bodies per question), not for a client that wants to dump the mailbox.
 // Windows are sliding, in-memory, global (there is exactly one user). Counters reset on
 // container restart, which an attacker holding only a token cannot cause.
+//
+// Two kinds of rejection:
+// - Pacing (calls/min, searches/hour, bodies/hour): the caller is just going fast. The call is
+//   refused with a "slow down" error, but it does NOT count toward the tripwire. An assistant
+//   that fans out parallel calls hits these in ordinary use, and revoking its token for that
+//   forces a fresh TOTP for nothing.
+// - Ceiling (bodies/day, distinct messages/day): the caller is pushing against the most mail a
+//   token may ever read. These count toward the tripwire, which revokes the token.
 
 export interface BudgetConfig {
   callsPerMin: number;       // any tool call
@@ -9,7 +17,7 @@ export interface BudgetConfig {
   bodiesPerHour: number;     // get_message that returns a body
   bodiesPerDay: number;
   distinctBodiesPerDay: number; // unique uids read per day (re-reading the same mail is cheap)
-  tripwireRejects: number;   // rejected calls within an hour before the token is revoked
+  tripwireRejects: number;   // ceiling (daily-cap) rejects within an hour before the token is revoked
 }
 
 class Window {
@@ -39,9 +47,9 @@ export class Budget {
 
   constructor(private cfg: BudgetConfig, private onTrip: () => void) {}
 
-  private reject(what: string, resetAt: Date): never {
-    if (!this.tripped) this.rejects.hit();
-    if (!this.tripped && this.rejects.count() >= this.cfg.tripwireRejects) {
+  private reject(what: string, resetAt: Date, ceiling = false): never {
+    if (ceiling && !this.tripped) this.rejects.hit();
+    if (ceiling && !this.tripped && this.rejects.count() >= this.cfg.tripwireRejects) {
       this.tripped = true;
       this.onTrip();
     }
@@ -64,9 +72,9 @@ export class Budget {
     const now = Date.now();
     for (const [k, t] of this.seen) if (t <= now - 86_400_000) this.seen.delete(k);
     if (this.bodiesH.count() >= this.cfg.bodiesPerHour) this.reject(`${this.cfg.bodiesPerHour} message reads/hour`, this.bodiesH.resetAt());
-    if (this.bodiesD.count() >= this.cfg.bodiesPerDay) this.reject(`${this.cfg.bodiesPerDay} message reads/day`, this.bodiesD.resetAt());
+    if (this.bodiesD.count() >= this.cfg.bodiesPerDay) this.reject(`${this.cfg.bodiesPerDay} message reads/day`, this.bodiesD.resetAt(), true);
     if (!this.seen.has(key) && this.seen.size >= this.cfg.distinctBodiesPerDay) {
-      this.reject(`${this.cfg.distinctBodiesPerDay} distinct messages/day`, new Date(Math.min(...this.seen.values()) + 86_400_000));
+      this.reject(`${this.cfg.distinctBodiesPerDay} distinct messages/day`, new Date(Math.min(...this.seen.values()) + 86_400_000), true);
     }
     this.bodiesH.hit(now); this.bodiesD.hit(now);
     if (!this.seen.has(key)) this.seen.set(key, now);
@@ -81,7 +89,7 @@ export class Budget {
     return {
       callsThisMinute: this.calls.count(), searchesThisHour: this.searches.count(),
       bodiesThisHour: this.bodiesH.count(), bodiesToday: this.bodiesD.count(), distinctToday: this.seen.size,
-      tripped: this.tripped,
+      ceilingRejectsThisHour: this.rejects.count(), tripped: this.tripped,
     };
   }
 }
