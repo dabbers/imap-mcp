@@ -7,6 +7,8 @@ Read-only IMAP MCP server (Streamable HTTP, stateless) for Claude and ChatGPT cu
 - `search_messages` — envelope metadata, newest first, filtered by from/to/subject/date, clamped to `MAX_DAYS_BACK`. **No body text search** (it would be a code-guessing oracle).
 - `get_message` — plain-text body (HTML flattened, links/images stripped, length-capped), attachment list only
 
+HTML normalization happens before sensitivity scoring and the visible-text budget. Genuine plain-text MIME parts are preferred; recognizable documents or fragments incorrectly labeled as text/plain are flattened too. HTML parsing is bounded by the message-size limit, a DOM-depth limit and a conservative markup-count limit; excessively complex input is marked truncated. Styles, scripts, templates and image/link targets are not returned. Plain-text code snippets and prose containing angle brackets are left alone. The HTML classification is intentionally heuristic.
+
 ## Read-only guarantees
 - Mailboxes opened with `EXAMINE` (`readOnly: true`); fetches use `BODY.PEEK`, so nothing is marked read.
 - No write, move, delete, flag, append or SMTP code paths exist.
@@ -50,7 +52,7 @@ Keep the default Claude network allowlist if you only use Claude. To enable both
 
 ### Validation
 
-`npm ci && npm test` compiles TypeScript and runs IP/CIDR, sensitivity, budget, epoch, and full OAuth integration tests for both Claude and ChatGPT callback flows, using local synthetic clients and no live mailbox. The tests verify discovery, public DCR, issuer identification, exact redirects, PKCE, TOTP, wrong resource/scope, signature and claim rejection, expiry, restart/epoch behavior, read-only tool listing and the iOS-safe completion page. Neither a live provider sign-in nor access through a deployed Traefik instance is exercised by these local tests.
+`npm ci && npm test` compiles TypeScript and runs IP/CIDR, sensitivity, MIME/HTML normalization, budget, epoch, and full OAuth integration tests for both Claude and ChatGPT callback flows, using local synthetic clients and no live mailbox. The tests verify discovery, public DCR, issuer identification, exact redirects, PKCE, TOTP, wrong resource/scope, signature and claim rejection, expiry, restart/epoch behavior, read-only tool listing and the iOS-safe completion page. Neither a live provider sign-in nor access through a deployed Traefik instance is exercised by these local tests.
 
 ## Exfiltration budgets
 Sized for how an assistant uses mail, so a stolen token can't bulk-export. All sliding windows, global:

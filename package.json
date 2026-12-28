@@ -8,7 +8,7 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "tsc --watch",
-    "test": "npm run build && node test/network.mjs && node test/connector-cidrs.mjs && node test/sens.mjs && node test/budget.mjs && node test/epoch.mjs && node test/oauth-flow.mjs claude && node test/oauth-flow.mjs chatgpt"
+    "test": "npm run build && node test/network.mjs && node test/connector-cidrs.mjs && node test/sens.mjs && node test/mail-body.mjs && node test/budget.mjs && node test/epoch.mjs && node test/oauth-flow.mjs claude && node test/oauth-flow.mjs chatgpt"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.20.0",
