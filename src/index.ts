@@ -10,6 +10,7 @@ import { scoreMessage, redactInline } from "./sensitivity.js";
 import { oauthRouter, verifyAccessToken, challenge, type OAuthConfig } from "./oauth.js";
 import { Budget, BudgetExceeded } from "./budget.js";
 import { loadEpoch, saveEpoch, epochWritable } from "./epoch.js";
+import { createIpAllowlist } from "./network.js";
 
 // ---------- config ----------
 function req(name: string): string {
@@ -88,25 +89,24 @@ const budget = new Budget(cfg.budget, () => {
   console.log(JSON.stringify({ ts: new Date().toISOString(), TRIPWIRE: "token revoked; fresh TOTP required", epochSaved: saved, budget: budget.snapshot() }));
 });
 
-// ---------- IPv4 allowlist ----------
-function ip4(s: string): number | null {
-  const m = /^(?:::ffff:)?(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(s);
-  if (!m) return null;
-  const p = m.slice(1).map(Number);
-  return p.some((x) => x > 255) ? null : ((p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]) >>> 0;
+// ---------- IP allowlist ----------
+const ipAllowed = createIpAllowlist(cfg.allowedCidrs);
+
+// Keep the known client callbacks and allow operators to pin additional exact HTTPS
+// callback URLs (e.g. existing ChatGPT connections with per-plugin callback IDs).
+const exactRedirects = (process.env.OAUTH_EXTRA_REDIRECT_URIS ?? "")
+  .split(",").map((s) => s.trim()).filter(Boolean);
+for (const uri of exactRedirects) {
+  const u = new URL(uri);
+  if (u.protocol !== "https:" || u.username || u.password || u.hash || u.search || u.href !== uri) {
+    throw new Error("OAUTH_EXTRA_REDIRECT_URIS must contain canonical HTTPS URLs without query strings, fragments or credentials");
+  }
 }
-const cidrs = cfg.allowedCidrs.map((c) => {
-  const [base, bits = "32"] = c.split("/");
-  const b = ip4(base); const n = Number(bits);
-  if (b === null || !(n >= 0 && n <= 32)) throw new Error(`Bad CIDR in ALLOWED_CIDRS: ${c}`);
-  const mask = n === 0 ? 0 : (~0 << (32 - n)) >>> 0;
-  return { net: (b & mask) >>> 0, mask };
-});
-function ipAllowed(ip: string): boolean {
-  if (cidrs.length === 0) return true;
-  const v = ip4(ip);
-  return v !== null && cidrs.some((c) => ((v & c.mask) >>> 0) === c.net);
-}
+const allowedRedirects = [
+  /^https:\/\/claude\.ai\/api\/mcp\/auth_callback$/,
+  /^https:\/\/chatgpt\.com\/connector_platform_oauth_redirect$/,
+  /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/callback$/,
+];
 
 // ---------- helpers ----------
 function cutoff(): Date {
@@ -406,12 +406,12 @@ const oauthCfg: OAuthConfig | undefined = cfg.totpSecret ? {
   accessTokenDays: cfg.accessTokenDays,
   get epoch() { return runtimeEpoch; },
   onAuthorized: () => budget.untrip(),
-  allowedRedirects: [/^https:\/\/claude\.ai\/api\/mcp\/auth_callback$/, /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/callback$/],
+  isRedirectAllowed: (uri) => exactRedirects.includes(uri) || allowedRedirects.some((re) => re.test(uri)),
 } : undefined;
 
-// Anthropic-only: applies to the MCP endpoint and the machine-called OAuth endpoints,
+// Trusted connector networks: applies to the MCP endpoint and the machine-called OAuth endpoints,
 // not to /oauth/authorize (that page is opened by your own browser).
-function anthropicOnly(reqst: Request, res: Response, next: NextFunction) {
+function connectorOnly(reqst: Request, res: Response, next: NextFunction) {
   if (!ipAllowed(reqst.ip ?? "")) {
     console.log(JSON.stringify({ ts: new Date().toISOString(), blocked_ip: reqst.ip, path: reqst.path.replace(cfg.pathSecret, "<secret>") }));
     return res.status(403).json({ error: "forbidden" });
@@ -443,11 +443,11 @@ app.get("/healthz", (_req, res) => res.send("ok"));
 const mcpPath = `/mcp/${cfg.pathSecret}`;
 
 if (oauthCfg) {
-  app.use(["/oauth/register", "/oauth/token"], anthropicOnly);
+  app.use(["/oauth/register", "/oauth/token"], connectorOnly);
   app.use(oauthRouter(oauthCfg));
 }
 
-app.post(mcpPath, anthropicOnly, auth, rateLimit, express.json({ limit: "256kb" }), async (reqst, res) => {
+app.post(mcpPath, connectorOnly, auth, rateLimit, express.json({ limit: "256kb" }), async (reqst, res) => {
   const ctx: Ctx = { ip: reqst.ip ?? "", ua: (reqst.header("user-agent") ?? "").slice(0, 120) };
   try {
     const server = buildServer(ctx);
@@ -469,7 +469,7 @@ app.post(mcpPath, anthropicOnly, auth, rateLimit, express.json({ limit: "256kb" 
   }
 });
 
-app.all(mcpPath, (_req, res) => res.status(405).set("Allow", "POST").end());
+app.all(mcpPath, connectorOnly, auth, (_req, res) => res.status(405).set("Allow", "POST").end());
 app.use((_req, res) => res.status(404).end());
 
 process.on("uncaughtException", (e) => console.error(JSON.stringify({ ts: new Date().toISOString(), uncaught: String(e?.stack ?? e) })));

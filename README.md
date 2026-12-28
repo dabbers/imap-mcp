@@ -1,6 +1,6 @@
 # imap-mcp-ro
 
-Read-only IMAP MCP server (Streamable HTTP, stateless) for Claude custom connectors.
+Read-only IMAP MCP server (Streamable HTTP, stateless) for Claude and ChatGPT custom connectors.
 
 ## Tools
 - `list_folders` — allowed folders only (`ALLOWED_FOLDERS`: comma-separated paths, or `*` for all; default `*`)
@@ -23,15 +23,34 @@ Each message is scored locally on sender, subject, body, recipients and attachme
 Run `npm run build && node test/sens.mjs` to check the rules.
 
 ## Access control (three layers)
-1. **IP allowlist** — the MCP endpoint and the machine-called OAuth endpoints (`/oauth/token`, `/oauth/register`) accept only Anthropic's published outbound range `160.79.104.0/21` (`ALLOWED_CIDRS`). Enforced in the app via `X-Forwarded-For` from Traefik, and again at the edge by the Traefik `ipallowlist` labels in compose. Anything else gets 403 and a `blocked_ip` log line. The TOTP page is deliberately *not* IP-restricted (you open it from your own browser). Check the range occasionally against Anthropic's IP page; if they add a range the connector will fail closed with 403s.
-2. **OAuth with TOTP** — a built-in OAuth 2.1 server (DCR + PKCE S256, as claude.ai requires). The consent page asks for a 6-digit code from your authenticator app. Tokens are HMAC-signed, expire after `ACCESS_TOKEN_DAYS` (default 14) and **there are no refresh tokens**, so when one expires Claude shows the connector as disconnected and you reconnect by entering a fresh TOTP. TOTP guessing: 5 failures/min per IP then exponential lockout for that IP (so a flood can't lock *you* out), 300/min global ceiling, each accepted code is dead for the rest of its window (no replay). Auth codes are single-use and live 5 min; only `https://claude.ai/api/mcp/auth_callback` (and Claude Code's loopback) may be a redirect, and the code is PKCE-bound, so an attacker-initiated authorize link can't harvest a token even if you type a TOTP into it. The TOTP page sends `frame-ancestors 'none'`. `TOKEN_EPOCH`: change it to kill every token at once. Startup refuses a non-hex signing key or non-base32 TOTP secret (a silent decode to an empty key would make tokens forgeable).
+1. **IP allowlist** — MCP and machine-called OAuth routes (`/oauth/token`, `/oauth/register`) accept only configured connector networks. Default: Anthropic's published `160.79.104.0/21`. For ChatGPT, add the current OpenAI connector prefixes as described below. The same `ALLOWED_CIDRS` value configures Express and Traefik; IPv4, IPv6, and mapped IPv4 socket addresses are supported. Requests outside the allowlist receive 403. The TOTP page remains browser-accessible. Do not disable the IP restriction on a public mail server; an allowlisted network is not a substitute for user authentication.
+2. **OAuth with TOTP** — a built-in OAuth 2.1 server (DCR, PKCE S256, RFC 9207 issuer identification). The consent page requires a code from your authenticator. Tokens are HMAC-signed, expire after `ACCESS_TOKEN_DAYS` (default 14) and bind the issuer, exact MCP resource, `mail:read` scope, and revocation epoch. No refresh tokens are issued: reconnect with a fresh TOTP when a token expires. TOTP guessing: 5 failures/min per IP then exponential lockout for that IP, 300/min global ceiling, accepted codes cannot be replayed in their window. Auth codes are single-use within a process and live 5 minutes. Only exact known/registered redirect URIs are allowed (Claude, ChatGPT's stable callback, the existing Claude Code loopback exception, and explicitly pinned HTTPS callbacks in `OAUTH_EXTRA_REDIRECT_URIS`). Startup refuses invalid signing keys or TOTP secrets. The TOTP page sends `frame-ancestors 'none'`. `TOKEN_EPOCH`: change it to kill every token at once.
 3. **Secret URL path** — still required on top; treat the URL as a password.
 
-Set up: `node dist/gen-totp.js` prints `TOTP_SECRET`, `TOKEN_SIGNING_KEY` and an `otpauth://` URI to add to 1Password/Authy/Google Authenticator. Connecting in claude.ai: add the connector URL with no client ID/secret (Claude self-registers), approve, enter the code.
+Set up: `node dist/gen-totp.js` prints `TOTP_SECRET`, `TOKEN_SIGNING_KEY` and an `otpauth://` URI to add to your authenticator. Connect in Claude with DCR (no static client secret), approve, enter the code.
 
-`node test/oauth-flow.mjs` exercises the whole flow (401 → discovery → DCR → TOTP → PKCE → token → restart → expiry). `node test/budget.mjs` and `node test/epoch.mjs` cover the tripwire and epoch persistence.
+After a correct TOTP the page returns 200 and navigates itself back to the verified client callback (meta refresh and manual continue link). The page's CSP has `form-action 'self'`; a cross-origin redirect from the form POST can silently fail on iOS. The 200 page preserves that workaround.
 
-After a correct code the page returns 200 and navigates itself back to Claude (meta refresh, plus a **Continue to Claude** button) instead of answering the form POST with a 302. The page's CSP has `form-action 'self'`, and some browsers apply that to a redirect that answers a form POST, which silently dropped the hop to claude.ai on iOS: the code was spent but the page never moved. A wrong or already-used code re-renders the form with a message, since the iOS sign-in sheet has no Back button.
+### Adding ChatGPT
+
+Keep the default Claude network allowlist if you only use Claude. To enable both providers:
+
+1. From a checkout of the repo on a machine with Node 22+ and internet access, run:
+
+   ```sh
+   node scripts/connector-cidrs.mjs
+   ```
+
+   This fetches OpenAI's published [ChatGPT connector prefixes](https://openai.com/chatgpt-connectors.json), validates them, and combines them with the default Claude CIDR. If needed, set `BASE_CONNECTOR_CIDRS` to your separately maintained non-OpenAI prefixes, or pass an already downloaded copy of the official JSON as the first argument. The script prints configuration only; it never modifies a firewall or opens access on errors.
+2. Paste the generated `ALLOWED_CIDRS=...` into Dokploy's Environment tab, confirm TOTP/signing-key auth is configured, and redeploy. Express and Traefik use this single setting. Re-run the generator periodically and redeploy when upstream ranges change; review [OpenAI's network guidance](https://developers.openai.com/api/docs/guides/ip-addresses). Do not keep appending old OpenAI ranges to `BASE_CONNECTOR_CIDRS`.
+3. In [ChatGPT Plugins](https://chatgpt.com/plugins), add a custom MCP server with the existing canonical URL `https://<PUBLIC_HOST>/mcp/<MCP_PATH_SECRET>`. Select OAuth, use discovery/Dynamic Client Registration (public client, no client secret), and select `mail:read` if a scope is requested. The stable callback is `https://chatgpt.com/connector_platform_oauth_redirect`. For a previously created plugin that displays a callback-ID-specific URL, add that **exact** HTTPS URI to `OAUTH_EXTRA_REDIRECT_URIS` and redeploy, or create a new connection. Do not use wildcard callback URLs.
+4. Complete TOTP consent and verify the plugin discovers the three read-only tools. Request a folder listing or a narrow, non-sensitive message search to verify the live connection. See the [OpenAI OAuth guide](https://developers.openai.com/plugins/build/auth).
+
+**Migration:** Existing access tokens from before audience/scope/issuer binding are intentionally rejected. Reconnect Claude once after deploying this update; no new TOTP secret or signing key is necessary. The existing client IDs and Claude callback remain accepted. The server still has a single user and global budgets/revocation epoch across all clients. Refresh remains deliberately unsupported.
+
+### Validation
+
+`npm ci && npm test` compiles TypeScript and runs IP/CIDR, sensitivity, budget, epoch, and full OAuth integration tests for both Claude and ChatGPT callback flows, using local synthetic clients and no live mailbox. The tests verify discovery, public DCR, issuer identification, exact redirects, PKCE, TOTP, wrong resource/scope, signature and claim rejection, expiry, restart/epoch behavior, read-only tool listing and the iOS-safe completion page. Neither a live provider sign-in nor access through a deployed Traefik instance is exercised by these local tests.
 
 ## Exfiltration budgets
 Sized for how an assistant uses mail, so a stolen token can't bulk-export. All sliding windows, global:
@@ -80,7 +99,7 @@ One JSON line per tool call: timestamp, client IP (`X-Forwarded-For` via Traefik
 Create an identity with a **custom password** and only "May access over IMAP" enabled (no send, POP3, ManageSieve, receive). Prefer pointing it at a dedicated copy mailbox fed by a forward rule, with retention matching `MAX_DAYS_BACK`, so the server never holds a credential to your primary mailbox. Set an expiry on the identity and rotate `MCP_PATH_SECRET` (re-add the connector) on any suspicion of leakage.
 
 ## Known limits
-- If Anthropic changes its egress range, the allowlist fails closed — update `ALLOWED_CIDRS` and the Traefik label.
+- If a provider changes its egress ranges, the allowlist fails closed — update the shared `ALLOWED_CIDRS` setting and redeploy.
 - If your domain is proxied through Cloudflare (orange cloud), the client IP Traefik sees is Cloudflare's and the allowlist will block everything. Keep it DNS-only, or configure Traefik to trust Cloudflare's `CF-Connecting-IP`.
 - Heuristic filtering can miss unusually-worded OTP mail; the copy-mailbox + Sieve approach (don't copy known auth senders) is the stronger layer.
 - Prompt injection via mail content is inherent to the use case: every result is labeled untrusted, but the model holding other write-capable connectors is the real risk surface.
