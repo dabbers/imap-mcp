@@ -21,6 +21,7 @@ services:
       MCP_PATH_SECRET: ${MCP_PATH_SECRET}
       PUBLIC_HOST: ${PUBLIC_HOST}
       ALLOWED_CIDRS: ${ALLOWED_CIDRS:-160.79.104.0/21}
+      OAUTH_EXTRA_REDIRECT_URIS: "${OAUTH_EXTRA_REDIRECT_URIS:-}"
       TOTP_SECRET: ${TOTP_SECRET}
       TOKEN_SIGNING_KEY: ${TOKEN_SIGNING_KEY}
       ACCESS_TOKEN_DAYS: ${ACCESS_TOKEN_DAYS:-14}
@@ -46,7 +47,7 @@ services:
     # Attach a domain to port 3000 in Dokploy's Domains tab (HTTPS on).
     # Second IP-allowlist layer at the edge (Dokploy's Traefik picks these up):
     labels:
-      - traefik.http.middlewares.mcp-anthropic.ipallowlist.sourcerange=160.79.104.0/21
+      - traefik.http.middlewares.mcp-anthropic.ipallowlist.sourcerange=${ALLOWED_CIDRS:-160.79.104.0/21}
       # The TOTP page is opened from your own browser, so only MCP + token/register get the allowlist.
       - traefik.http.routers.imap-mcp-api.rule=Host(`${PUBLIC_HOST}`) && (PathPrefix(`/mcp/`) || Path(`/oauth/token`) || Path(`/oauth/register`))
       - traefik.http.routers.imap-mcp-api.entrypoints=websecure

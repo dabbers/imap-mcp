@@ -3,11 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Read-only IMAP MCP server (Streamable HTTP) for Claude custom connectors",
+  "description": "Read-only IMAP MCP server (Streamable HTTP) for Claude and ChatGPT custom connectors",
   "scripts": {
     "build": "tsc",
     "start": "node dist/index.js",
-    "dev": "tsc --watch"
+    "dev": "tsc --watch",
+    "test": "npm run build && node test/network.mjs && node test/connector-cidrs.mjs && node test/sens.mjs && node test/budget.mjs && node test/epoch.mjs && node test/oauth-flow.mjs claude && node test/oauth-flow.mjs chatgpt"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.20.0",

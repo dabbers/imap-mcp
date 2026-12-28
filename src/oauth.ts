@@ -1,8 +1,8 @@
-// Minimal OAuth 2.1 authorization server for exactly one client (Claude) and one user (you).
+// Minimal OAuth 2.1 authorization server for trusted MCP clients and one user (you).
 // - Dynamic Client Registration (stateless: client_id is a signed blob of its redirect_uris)
 // - Authorization code + PKCE S256; the "login" is a TOTP code from your authenticator
 // - Access tokens are HMAC-signed, expire after ACCESS_TOKEN_DAYS, and there are NO refresh
-//   tokens, so Claude must send you back to the TOTP page when a token expires.
+//   tokens, so clients must send you back to the TOTP page when a token expires.
 // - TOKEN_EPOCH env: bump it to invalidate every token ever issued.
 
 import crypto from "node:crypto";
@@ -17,7 +17,7 @@ export interface OAuthConfig {
   accessTokenDays: number;
   readonly epoch: string;
   onAuthorized?: () => void;
-  allowedRedirects: RegExp[];
+  isRedirectAllowed: (uri: string) => boolean;
 }
 
 // ---------- signed blobs ----------
@@ -42,19 +42,21 @@ function verify<T extends object>(key: Buffer, blob: string, kind: string): T | 
 }
 
 type Client = { rid: string[]; k: string };
-type Code = { c: string; r: string; ch: string; exp: number; n: string; k: string };
-type Token = { exp: number; e: string; n: string; k: string };
+type Code = { c: string; r: string; ch: string; aud: string; scope: string; iss: string; exp: number; n: string; k: string };
+type Token = { exp: number; e: string; n: string; k: string; aud: string; scope: string; iss: string };
+const MAIL_SCOPE = "mail:read";
 
 export function verifyAccessToken(cfg: OAuthConfig, header: string | undefined): boolean {
   const t = header?.startsWith("Bearer ") ? header.slice(7) : "";
   if (!t) return false;
   const p = verify<Token>(cfg.signingKey, t, "at");
-  return !!p && p.e === cfg.epoch && p.exp > Date.now() / 1000;
+  return !!p && p.e === cfg.epoch && p.exp > Date.now() / 1000
+    && p.aud === cfg.resource && p.iss === cfg.issuer && p.scope === MAIL_SCOPE;
 }
 
 export function challenge(cfg: OAuthConfig, res: Response) {
   res.status(401)
-    .set("WWW-Authenticate", `Bearer resource_metadata="${cfg.issuer}/.well-known/oauth-protected-resource${new URL(cfg.resource).pathname}"`)
+    .set("WWW-Authenticate", `Bearer resource_metadata="${cfg.issuer}/.well-known/oauth-protected-resource${new URL(cfg.resource).pathname}", scope="${MAIL_SCOPE}"`)
     .json({ error: "unauthorized" });
 }
 
@@ -101,6 +103,7 @@ export function oauthRouter(cfg: OAuthConfig): Router {
   // --- discovery ---
   r.get("/.well-known/oauth-authorization-server", (_q, res) => res.json({
     issuer: cfg.issuer,
+    authorization_response_iss_parameter_supported: true,
     authorization_endpoint: `${cfg.issuer}/oauth/authorize`,
     token_endpoint: `${cfg.issuer}/oauth/token`,
     registration_endpoint: `${cfg.issuer}/oauth/register`,
@@ -108,12 +111,12 @@ export function oauthRouter(cfg: OAuthConfig): Router {
     grant_types_supported: ["authorization_code"],
     code_challenge_methods_supported: ["S256"],
     token_endpoint_auth_methods_supported: ["none"],
-    scopes_supported: ["mail:read"],
+    scopes_supported: [MAIL_SCOPE],
   }));
   const prm = (_q: Request, res: Response) => res.json({
     resource: cfg.resource,
     authorization_servers: [cfg.issuer],
-    scopes_supported: ["mail:read"],
+    scopes_supported: [MAIL_SCOPE],
     bearer_methods_supported: ["header"],
   });
   // Only the secret-suffixed path serves the real resource URL. The bare path exists for
@@ -124,8 +127,11 @@ export function oauthRouter(cfg: OAuthConfig): Router {
   // --- dynamic client registration (stateless) ---
   r.post("/oauth/register", json, (q, res) => {
     const uris: unknown = q.body?.redirect_uris;
-    if (!Array.isArray(uris) || uris.length === 0 || !uris.every((u) => typeof u === "string" && cfg.allowedRedirects.some((re) => re.test(u)))) {
+    if (!Array.isArray(uris) || uris.length === 0 || !uris.every((u) => typeof u === "string" && cfg.isRedirectAllowed(u))) {
       return res.status(400).json({ error: "invalid_redirect_uri", error_description: "redirect_uri not allowed" });
+    }
+    if (q.body?.token_endpoint_auth_method !== undefined && q.body.token_endpoint_auth_method !== "none") {
+      return res.status(400).json({ error: "invalid_client_metadata", error_description: "Only public clients with PKCE are supported" });
     }
     const client_id = sign(cfg.signingKey, { rid: uris }, "cl");
     res.status(201).json({
@@ -135,17 +141,28 @@ export function oauthRouter(cfg: OAuthConfig): Router {
   });
 
   // --- authorize: show TOTP form ---
-  function parseAuthz(src: Record<string, unknown>) {
+  // A missing resource/scope is accepted for existing Claude clients, but any
+  // supplied value must identify this MCP server and its only supported scope.
+  const resourceValid = (value: unknown) => value === undefined || value === cfg.resource;
+  const scopeValid = (value: unknown) => value === undefined || value === "" || value === MAIL_SCOPE;
+  type Authz = { client_id: string; redirect_uri: string; code_challenge: string; state: string; resource: string; scope: string };
+  type AuthzError = { err: string; error?: string; redirect_uri?: string; state?: string };
+  function parseAuthz(src: Record<string, unknown>): Authz | AuthzError {
     const client_id = String(src.client_id ?? "");
     const redirect_uri = String(src.redirect_uri ?? "");
     const code_challenge = String(src.code_challenge ?? "");
     const state = String(src.state ?? "");
     const cl = verify<Client>(cfg.signingKey, client_id, "cl");
     if (!cl) return { err: "unknown client_id" };
-    if (!cl.rid.includes(redirect_uri)) return { err: "redirect_uri not registered" };
-    if (String(src.response_type ?? "code") !== "code") return { err: "unsupported response_type" };
-    if (String(src.code_challenge_method ?? "") !== "S256" || !/^[A-Za-z0-9_-]{43}$/.test(code_challenge)) return { err: "PKCE S256 required" };
-    return { client_id, redirect_uri, code_challenge, state };
+    // Re-check the current policy too, so formerly allowed clients cannot keep
+    // receiving authorization codes after their configured redirect is removed.
+    if (!cl.rid.includes(redirect_uri) || !cfg.isRedirectAllowed(redirect_uri)) return { err: "redirect_uri not registered" };
+    const fail = (error: string, err: string): AuthzError => ({ error, err, redirect_uri, state });
+    if (String(src.response_type ?? "code") !== "code") return fail("unsupported_response_type", "unsupported response_type");
+    if (String(src.code_challenge_method ?? "") !== "S256" || !/^[A-Za-z0-9_-]{43}$/.test(code_challenge)) return fail("invalid_request", "PKCE S256 required");
+    if (!resourceValid(src.resource)) return fail("invalid_target", "resource does not match this MCP server");
+    if (!scopeValid(src.scope)) return fail("invalid_scope", "unsupported scope");
+    return { client_id, redirect_uri, code_challenge, state, resource: cfg.resource, scope: MAIL_SCOPE };
   }
 
   r.use("/oauth/authorize", (_q, res, next) => {
@@ -154,9 +171,9 @@ export function oauthRouter(cfg: OAuthConfig): Router {
     next();
   });
   const esc = (v: string) => v.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  function form(a: { client_id: string; redirect_uri: string; code_challenge: string; state: string }, err?: string) {
+  function form(a: Authz, err?: string) {
     const host = new URL(a.redirect_uri).host;
-    const hidden = (["client_id", "redirect_uri", "code_challenge", "state"] as const)
+    const hidden = (["client_id", "redirect_uri", "code_challenge", "state", "resource", "scope"] as const)
       .map((k) => `<input type=hidden name=${k} value="${esc(a[k])}">`).join("");
     return page("Connect mail", `<h1>Connect read-only mail</h1>
 <p>Granting <code>${esc(host)}</code> read access for <b>${cfg.accessTokenDays} days</b>. Enter the current code from your authenticator.</p>
@@ -165,15 +182,37 @@ ${err ? `<p class=err>${err}</p>` : ""}<form method=post action="/oauth/authoriz
 <button>Approve</button></form>`);
   }
 
+  function callback(uri: string, state: string | undefined, params: Record<string, string>) {
+    const u = new URL(uri);
+    for (const [key, value] of Object.entries(params)) u.searchParams.set(key, value);
+    if (state) u.searchParams.set("state", state);
+    u.searchParams.set("iss", cfg.issuer); // RFC 9207 issuer identification
+    return u.toString();
+  }
+
+  // Avoid cross-origin redirect responses to a TOTP form POST (iOS CSP issue).
+  function returnPage(res: Response, url: string, approved: boolean) {
+    const href = esc(url);
+    const title = approved ? "Approved" : "Unable to authorize";
+    return res.send(page(title, `<h1>${title}</h1><p>Returning you to your MCP client…</p>
+<p><a class=btn href="${href}">Continue to your MCP client</a></p>`, `<meta http-equiv=refresh content="0;url=${href}">`));
+  }
+  function authzError(res: Response, e: AuthzError, isPost: boolean) {
+    // Never redirect an unknown client or an unregistered redirect URI.
+    if (!e.redirect_uri || !e.error) return res.status(400).send(page("Error", `<h1>Invalid request</h1><p class=err>${e.err}</p>`));
+    const url = callback(e.redirect_uri, e.state, { error: e.error, error_description: e.err });
+    return isPost ? returnPage(res, url, false) : res.redirect(302, url);
+  }
+
   r.get("/oauth/authorize", (q, res) => {
     const a = parseAuthz(q.query as Record<string, unknown>);
-    if ("err" in a) return res.status(400).send(page("Error", `<h1>Invalid request</h1><p class=err>${a.err}</p>`));
+    if ("err" in a) return authzError(res, a, false);
     res.send(form(a));
   });
 
   r.post("/oauth/authorize", form_, (q, res) => {
     const a = parseAuthz(q.body ?? {});
-    if ("err" in a) return res.status(400).send(page("Error", `<h1>Invalid request</h1><p class=err>${a.err}</p>`));
+    if ("err" in a) return authzError(res, a, true);
     const ip = q.ip ?? "";
     if (!totpAttemptAllowed(ip)) return res.status(429).send(page("Slow down", "<h1>Too many attempts</h1><p>Try again later.</p>"));
     const totp = String(q.body?.totp ?? "").replace(/\s/g, "");
@@ -190,20 +229,9 @@ ${err ? `<p class=err>${err}</p>` : ""}<form method=post action="/oauth/authoriz
     }
     usedTotp.set(totp, now);
     const nonce = crypto.randomBytes(12).toString("base64url");
-    const code = sign(cfg.signingKey, { c: a.client_id, r: a.redirect_uri, ch: a.code_challenge, exp: Math.floor(Date.now() / 1000) + 300, n: nonce }, "ac");
+    const code = sign(cfg.signingKey, { c: a.client_id, r: a.redirect_uri, ch: a.code_challenge, aud: a.resource, scope: a.scope, iss: cfg.issuer, exp: Math.floor(Date.now() / 1000) + 300, n: nonce }, "ac");
     console.log(JSON.stringify({ ts: new Date().toISOString(), oauth: "totp_ok", ip: q.ip }));
-    const u = new URL(a.redirect_uri);
-    u.searchParams.set("code", code);
-    if (a.state) u.searchParams.set("state", a.state);
-    // No 302 here. This page's CSP has form-action 'self', and browsers disagree on whether
-    // form-action also covers a redirect that answers the form POST. Where it does, the hop to
-    // claude.ai is dropped silently: the TOTP is already consumed, but the page never moves (the
-    // iOS symptom). A 200 page that navigates itself is an ordinary top-level navigation, which
-    // form-action doesn't govern, and the button is a manual fallback.
-    const href = esc(u.toString());
-    res.send(page("Approved", `<h1>Approved</h1><p>Returning you to Claude…</p>
-<p><a class=btn href="${href}">Continue to Claude</a></p>
-<p>If nothing happens, tap the button. It works for 5 minutes.</p>`, `<meta http-equiv=refresh content="0;url=${href}">`));
+    return returnPage(res, callback(a.redirect_uri, a.state, { code }), true);
   });
 
   // --- token ---
@@ -211,9 +239,11 @@ ${err ? `<p class=err>${err}</p>` : ""}<form method=post action="/oauth/authoriz
     const b = q.body ?? {};
     if (b.grant_type === "refresh_token") return res.status(400).json({ error: "invalid_grant", error_description: "refresh not supported; re-authorize" });
     if (b.grant_type !== "authorization_code") return res.status(400).json({ error: "unsupported_grant_type" });
+    if (!resourceValid(b.resource)) return res.status(400).json({ error: "invalid_target" });
+    if (!scopeValid(b.scope)) return res.status(400).json({ error: "invalid_scope" });
     const c = verify<Code>(cfg.signingKey, String(b.code ?? ""), "ac");
-    if (!c || c.exp < Date.now() / 1000 || usedCodes.has(c.n)) return res.status(400).json({ error: "invalid_grant" });
-    if (String(b.client_id ?? "") !== c.c || String(b.redirect_uri ?? c.r) !== c.r) return res.status(400).json({ error: "invalid_grant" });
+    if (!c || c.exp <= Date.now() / 1000 || usedCodes.has(c.n) || c.aud !== cfg.resource || c.iss !== cfg.issuer || c.scope !== MAIL_SCOPE) return res.status(400).json({ error: "invalid_grant" });
+    if (String(b.client_id ?? "") !== c.c || String(b.redirect_uri ?? "") !== c.r || !cfg.isRedirectAllowed(c.r)) return res.status(400).json({ error: "invalid_grant" });
     const ver = String(b.code_verifier ?? "");
     const want = crypto.createHash("sha256").update(ver).digest("base64url");
     if (!/^[A-Za-z0-9._~-]{43,128}$/.test(ver) || want !== c.ch) return res.status(400).json({ error: "invalid_grant", error_description: "PKCE verification failed" });
@@ -221,10 +251,10 @@ ${err ? `<p class=err>${err}</p>` : ""}<form method=post action="/oauth/authoriz
     const t = setTimeout(() => usedCodes.delete(c.n), 600_000); (t as any).unref?.();
 
     const expires_in = Math.floor(cfg.accessTokenDays * 86400);
-    const access_token = sign(cfg.signingKey, { exp: Math.floor(Date.now() / 1000) + expires_in, e: cfg.epoch, n: crypto.randomBytes(8).toString("base64url") }, "at");
+    const access_token = sign(cfg.signingKey, { exp: Math.floor(Date.now() / 1000) + expires_in, e: cfg.epoch, aud: c.aud, iss: c.iss, scope: c.scope, n: crypto.randomBytes(8).toString("base64url") }, "at");
     console.log(JSON.stringify({ ts: new Date().toISOString(), oauth: "token_issued", ip: q.ip, expires_in }));
     cfg.onAuthorized?.();
-    res.set("Cache-Control", "no-store").json({ access_token, token_type: "Bearer", expires_in, scope: "mail:read" });
+    res.set("Cache-Control", "no-store").json({ access_token, token_type: "Bearer", expires_in, scope: MAIL_SCOPE });
   });
 
   return r;
